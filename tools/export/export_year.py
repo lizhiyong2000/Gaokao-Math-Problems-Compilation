@@ -23,6 +23,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
@@ -102,7 +103,8 @@ def ensure_tex(out_tex: Path, doc: str) -> str:
     return "written"
 
 
-def compile_pdf(out_tex: Path, force: bool = False) -> None:
+def compile_pdf(out_tex: Path, force: bool = False) -> int:
+    """渲染 PDF，返回日志中的错误数（>0 表示带错产出，与旧行为一致不阻断）。"""
     rel = out_tex.relative_to(REPO)
     latexmk = find_latexmk()
     # TeX Live 不在 PATH 时，把 latexmk 所在 bin 目录补进子进程 PATH，
@@ -110,8 +112,12 @@ def compile_pdf(out_tex: Path, force: bool = False) -> None:
     env = dict(os.environ)
     texbin = Path(latexmk).parent
     env["PATH"] = f"{texbin}{os.pathsep}{env.get('PATH', '')}"
+    started = time.time()
     cmd = [
-        latexmk, "-xelatex", "-interaction=nonstopmode", "-halt-on-error",
+        latexmk, "-xelatex", "-interaction=nonstopmode",
+        # -f：xelatex 带错（如 center 包裹 float 图的历史问题）时继续跑完
+        # xdv→PDF 转换，与旧导出的“带错产出”行为一致
+        "-f",
         "-e", '$xelatex = "xelatex -cnf-line=extra_mem_bot=10000000 %O %S"',
         # 注意：这里的 latexmk 只认等号连写（-output-directory=dir），空格分开会报 unknown option
         f"-output-directory={out_tex.parent.relative_to(REPO)}",
@@ -123,12 +129,23 @@ def compile_pdf(out_tex: Path, force: bool = False) -> None:
     run = subprocess.run(
         cmd, cwd=REPO, env=env, capture_output=True, text=True, timeout=1800
     )
-    if run.returncode != 0:
-        log = out_tex.with_suffix(".log")
+    # 与旧导出一致：nonstopmode 不加 -halt-on-error，带错继续出 PDF；
+    # 成败以「PDF 是否更新」判定，日志错误数只作提示。
+    out_pdf = out_tex.with_suffix(".pdf")
+    ok = (
+        out_pdf.exists()
+        and out_pdf.stat().st_size > 0
+        and out_pdf.stat().st_mtime >= started - 2
+    )
+    log = out_tex.with_suffix(".log")
+    err_lines = []
+    if log.exists():
+        err_lines = [line for line in log.read_text(errors="ignore").splitlines()
+                     if line.startswith("!")]
+    if not ok:
         detail = f"（日志：{log.relative_to(REPO)}）" if log.exists() else ""
-        raise RuntimeError(f"latexmk 失败{detail}\n{run.stdout[-1500:]}")
-    # 清理本卷的辅助文件（只按本卷文件名匹配；目录里还有其他卷在并行编译，
-    # 不能整目录清），留下 tex 与 pdf。
+        raise RuntimeError(f"latexmk 未产出 PDF{detail}\n{run.stdout[-1500:]}")
+    # 清理本卷辅助文件：无错不留 log，有错保留 log 供排查（与旧导出一致）
     stem = out_tex.stem
     for extra in out_tex.parent.iterdir():
         name = extra.name
@@ -136,8 +153,11 @@ def compile_pdf(out_tex: Path, force: bool = False) -> None:
             continue
         if extra.suffix in (".tex", ".pdf"):
             continue
+        if extra.suffix == ".log" and err_lines:
+            continue
         if extra.is_file():
             extra.unlink()
+    return len(err_lines)
 
 
 def export_paper(source: Path, year: str, styles_text: str, make_pdf: bool, force: bool) -> dict:
@@ -153,8 +173,10 @@ def export_paper(source: Path, year: str, styles_text: str, make_pdf: bool, forc
     need = force or not out_pdf.exists() or out_pdf.stat().st_mtime < out_tex.stat().st_mtime
     if not need:
         return {"title": title, "status": "up-to-date"}
-    compile_pdf(out_tex, force=force)
-    return {"title": title, "status": "compiled" if state == "written" else "recompiled"}
+    errors = compile_pdf(out_tex, force=force)
+    result = {"title": title, "status": "compiled" if state == "written" else "recompiled",
+              "errors": errors}
+    return result
 
 
 def year_dirs() -> list[str]:
@@ -215,14 +237,18 @@ def main() -> None:
                 try:
                     r = fut.result()
                     results.append(r)
-                    print(f"  ✓ {r['title']}：{tag[r['status']]}")
+                    errs = r.get("errors", 0)
+                    note = f"，⚠️ 带错产出（{errs} 处，log 已留）" if errs else ""
+                    print(f"  ✓ {r['title']}：{tag[r['status']]}{note}")
                 except Exception as exc:  # noqa: BLE001
                     results.append({"title": src.name, "failed": True})
                     print(f"  ✗ {src.name}：{exc}")
         fails = [r for r in results if r.get("failed")]
+        errored = [r for r in results if r.get("errors")]
         done = len(results) - len(fails)
         print(f"[{year}] 完成 {done}/{len(results)}"
-              + (f"，失败：{[f['title'] for f in fails]}" if fails else ""))
+              + (f"，失败：{[f['title'] for f in fails]}" if fails else "")
+              + (f"；带错产出：{[e['title'] for e in errored]}" if errored else ""))
         any_fail = any_fail or bool(fails)
     if any_fail:
         sys.exit(1)
