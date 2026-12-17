@@ -9,13 +9,17 @@
   2. 在仓库根目录用 latexmk（xelatex）渲染出同名 PDF。
 
 增量规则：tex 内容与目标一致时不改写（避免 mtime 变动触发重编）；
-PDF 缺失、tex 更新或 --force 时才重新编译。
+PDF 缺失、tex 更新或 --force 时才重新编译。导出前先整体清理
+output/<年份>/ 目录（整目录删除后重建，旧产物包括另一种版本的
+文件都会被清掉，需要两种版本时连续跑两次即可）。
 
 用法：
-  python3 tools/export/export_year.py 2013          # 导出 2013 年
-  python3 tools/export/export_year.py 2013 --force  # 强制重编全部 PDF
-  python3 tools/export/export_year.py 2013 --no-pdf # 只生成 tex
-  python3 tools/export/export_year.py --all         # content/ 下所有年份
+  python3 tools/export/export_year.py 2013           # 导出 2013 年试卷版
+  python3 tools/export/export_year.py 2021-2026       # 年份闭区间
+  python3 tools/export/export_year.py 2013 --answers # 只导出解析版
+  python3 tools/export/export_year.py 2013 --force   # 强制重编全部 PDF
+  python3 tools/export/export_year.py 2013 --no-pdf  # 只生成 tex
+  python3 tools/export/export_year.py --all          # content/ 下所有年份
 """
 
 import argparse
@@ -194,14 +198,32 @@ def year_dirs() -> list[str]:
     )
 
 
+def expand_year_spec(spec: str, years: list[str]) -> list[str]:
+    """单年（2013）或闭区间（2021-2026）；返回范围内实际存在的年份列表。"""
+    if "-" in spec:
+        parts = spec.split("-")
+        if len(parts) != 2 or not all(p.isdigit() and len(p) == 4 for p in parts):
+            sys.exit(f"错误：无法识别的年份「{spec}」（应为 2013 或 2021-2026）")
+        lo, hi = int(parts[0]), int(parts[1])
+        if lo > hi:
+            sys.exit(f"错误：年份区间起点大于终点（{spec}）")
+        hit = [y for y in years if lo <= int(y) <= hi]
+        if not hit:
+            sys.exit(f"错误：{spec} 范围内没有可用年份。可用：{', '.join(years)}")
+        return hit
+    if spec not in years:
+        sys.exit(f"错误：content/{spec} 不存在。可用年份：{', '.join(years)}")
+    return [spec]
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="按年导出单文件试卷（tex + pdf）")
-    ap.add_argument("year", nargs="?", help="四位年份，如 2013；或用 --all")
+    ap.add_argument("year", nargs="?", help="年份：2013 单年、2021-2026 闭区间；或用 --all")
     ap.add_argument("--all", action="store_true", help="导出 content/ 下所有年份")
     ap.add_argument("--force", action="store_true", help="强制重编 PDF（忽略增量）")
     ap.add_argument("--no-pdf", action="store_true", help="只生成 tex，不编译 PDF")
     ap.add_argument("--answers", action="store_true",
-                    help="同时输出解析版（解析版-卷名.tex/pdf，含答案与解析）")
+                    help="只输出解析版（解析版-卷名.tex/pdf，含答案与解析），不导出试卷版")
     ap.add_argument("--jobs", type=int, default=2, help="并行编译数（默认 2）")
     args = ap.parse_args()
 
@@ -209,11 +231,9 @@ def main() -> None:
     if args.all:
         targets = years
     elif args.year:
-        if args.year not in years:
-            sys.exit(f"错误：content/{args.year} 不存在。可用年份：{', '.join(years)}")
-        targets = [args.year]
+        targets = expand_year_spec(args.year, years)
     else:
-        sys.exit("用法：export_year.py <年份> [--all] [--force] [--no-pdf] [--jobs N]")
+        sys.exit("用法：export_year.py <年份或区间> [--all] [--answers] [--force] [--no-pdf] [--jobs N]")
 
     styles_path = REPO / "styles.tex"
     if not styles_path.exists():
@@ -226,9 +246,15 @@ def main() -> None:
         if not sources:
             print(f"[{year}] 没有试卷源文件，跳过")
             continue
+        # 先清理目标目录（用户拍板：整目录清理，无论导出哪种版本都先删后建；
+        # 更名/删除的旧卷产物随之清掉，产物永远与本次导出模式一致）
+        out_dir = REPO / "output" / year
+        if out_dir.exists():
+            shutil.rmtree(out_dir)
+            print(f"[{year}] 已清理 {out_dir.relative_to(REPO)}/")
         print(f"[{year}] {len(sources)} 份试卷，"
               f"{'仅生成 tex' if args.no_pdf else 'tex + pdf'}"
-              + "，含解析版" if args.answers else ""
+              + ("，仅解析版" if args.answers else "，仅试卷版")
               + f"，并行 {args.jobs}")
         results: list[dict] = []
         tag = {
@@ -237,8 +263,9 @@ def main() -> None:
             "recompiled": "PDF 已重编译", "skipped-dup": "跳过（源即目标）",
         }
         with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
-            jobs = [(s, False) for s in sources] \
-                + ([(s, True) for s in sources] if args.answers else [])
+            # --answers：只出解析版，不再同时导出试卷版（用户拍板）
+            jobs = ([(s, True) for s in sources] if args.answers
+                    else [(s, False) for s in sources])
             futures = {
                 pool.submit(export_paper, s, year, styles_text,
                             not args.no_pdf, args.force, ans): s
