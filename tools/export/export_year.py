@@ -59,7 +59,7 @@ FONT_SUBS = [
 ]
 
 
-def build_preamble(styles_text: str, src_rel: str) -> str:
+def build_preamble(styles_text: str, src_rel: str, answers: bool) -> str:
     body = styles_text
     for old, new in FONT_SUBS:
         count = body.count(old)
@@ -70,7 +70,8 @@ def build_preamble(styles_text: str, src_rel: str) -> str:
         f"% 自动生成：单文件试卷（源 {src_rel}，可独立编译）\n"
         "\\documentclass[12pt, oneside, UTF8]{ctexbook}\n"
     )
-    return head + body + "\n\\showanswerfalse\n\\tallpagefalse\n\\begin{document}\n\\mainmatter\n"
+    showanswer = "\\showanswertrue" if answers else "\\showanswerfalse"
+    return head + body + f"\n{showanswer}\n\\tallpagefalse\n\\begin{{document}}\n\\mainmatter\n"
 
 
 def chapter_title(source_text: str, src: Path) -> str:
@@ -81,12 +82,13 @@ def chapter_title(source_text: str, src: Path) -> str:
     sys.exit(f"错误：{src} 里找不到 \\chapter{{…}} 卷名行")
 
 
-def render_tex(styles_text: str, source: Path, src_rel: str, year: str) -> tuple[str, str]:
-    """返回 (卷名, 完整单文件 tex 文本)。"""
+def render_tex(styles_text: str, source: Path, src_rel: str, year: str,
+               answers: bool = False) -> tuple[str, str]:
+    """返回 (卷名, 完整单文件 tex 文本)。answers=True 时开启答案与解析渲染。"""
     body = source.read_text(encoding="utf-8")
     title = chapter_title(body, source)
     doc = (
-        build_preamble(styles_text, src_rel)
+        build_preamble(styles_text, src_rel, answers)
         + f"\\examyear{{{year}年}}\n"
         + body
         + "\n\\end{document}"
@@ -160,21 +162,24 @@ def compile_pdf(out_tex: Path, force: bool = False) -> int:
     return len(err_lines)
 
 
-def export_paper(source: Path, year: str, styles_text: str, make_pdf: bool, force: bool) -> dict:
+def export_paper(source: Path, year: str, styles_text: str, make_pdf: bool,
+                 force: bool, answers: bool = False) -> dict:
     rel = source.relative_to(REPO).as_posix()
-    title, doc = render_tex(styles_text, source, rel, year)
-    out_tex = REPO / "output" / year / f"{title}.tex"
+    title, doc = render_tex(styles_text, source, rel, year, answers=answers)
+    # 解析版加前缀，与试卷版同目录共存；命名与题库 App 档案约定一致
+    file_title = f"解析版-{title}" if answers else title
+    out_tex = REPO / "output" / year / f"{file_title}.tex"
     if out_tex.resolve() == source.resolve():
-        return {"title": title, "status": "skipped-dup"}
+        return {"title": file_title, "status": "skipped-dup"}
     state = ensure_tex(out_tex, doc)
     if not make_pdf:
-        return {"title": title, "status": state}
+        return {"title": file_title, "status": state}
     out_pdf = out_tex.with_suffix(".pdf")
     need = force or not out_pdf.exists() or out_pdf.stat().st_mtime < out_tex.stat().st_mtime
     if not need:
-        return {"title": title, "status": "up-to-date"}
+        return {"title": file_title, "status": "up-to-date"}
     errors = compile_pdf(out_tex, force=force)
-    result = {"title": title, "status": "compiled" if state == "written" else "recompiled",
+    result = {"title": file_title, "status": "compiled" if state == "written" else "recompiled",
               "errors": errors}
     return result
 
@@ -195,6 +200,8 @@ def main() -> None:
     ap.add_argument("--all", action="store_true", help="导出 content/ 下所有年份")
     ap.add_argument("--force", action="store_true", help="强制重编 PDF（忽略增量）")
     ap.add_argument("--no-pdf", action="store_true", help="只生成 tex，不编译 PDF")
+    ap.add_argument("--answers", action="store_true",
+                    help="同时输出解析版（解析版-卷名.tex/pdf，含答案与解析）")
     ap.add_argument("--jobs", type=int, default=2, help="并行编译数（默认 2）")
     args = ap.parse_args()
 
@@ -220,7 +227,9 @@ def main() -> None:
             print(f"[{year}] 没有试卷源文件，跳过")
             continue
         print(f"[{year}] {len(sources)} 份试卷，"
-              f"{'仅生成 tex' if args.no_pdf else 'tex + pdf'}，并行 {args.jobs}")
+              f"{'仅生成 tex' if args.no_pdf else 'tex + pdf'}"
+              + "，含解析版" if args.answers else ""
+              + f"，并行 {args.jobs}")
         results: list[dict] = []
         tag = {
             "kept": "tex 已最新", "written": "tex 已生成",
@@ -228,9 +237,12 @@ def main() -> None:
             "recompiled": "PDF 已重编译", "skipped-dup": "跳过（源即目标）",
         }
         with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
+            jobs = [(s, False) for s in sources] \
+                + ([(s, True) for s in sources] if args.answers else [])
             futures = {
-                pool.submit(export_paper, s, year, styles_text, not args.no_pdf, args.force): s
-                for s in sources
+                pool.submit(export_paper, s, year, styles_text,
+                            not args.no_pdf, args.force, ans): s
+                for s, ans in jobs
             }
             for fut in as_completed(futures):
                 src = futures[fut]

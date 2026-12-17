@@ -20,14 +20,15 @@ pdf-answer: image-layout
 image-layout: $(IMAGE_LAYOUT_OUTPUT)
 
 # 按年导出单文件试卷到 output/<年份>/：先生成可独立编译的 tex，再渲染同名 PDF
-# 用法：make export-year YEAR=2001   （可选 EXPORT_FLAGS="--force --jobs 4"）
+# 用法：make export-year YEAR=2001              （可选 EXPORT_FLAGS="--force --jobs 4"）
+#       make export-year YEAR=2001 ANSWERS=1     （额外输出解析版 解析版-卷名.pdf）
 export-year:
 	@test -n "$(YEAR)" || { echo "用法: make export-year YEAR=<四位年份>，如 make export-year YEAR=2001"; exit 2; }
-	python3 $(EXPORT_SCRIPT) $(YEAR) $(EXPORT_FLAGS)
+	python3 $(EXPORT_SCRIPT) $(YEAR) $(EXPORT_FLAGS) $(if $(ANSWERS),--answers)
 
-# 导出 content/ 下全部年份（tex + pdf）
+# 导出 content/ 下全部年份（tex + pdf；可加 ANSWERS=1 一并出解析版）
 export-all:
-	python3 $(EXPORT_SCRIPT) --all $(EXPORT_FLAGS)
+	python3 $(EXPORT_SCRIPT) --all $(EXPORT_FLAGS) $(if $(ANSWERS),--answers)
 
 clean:
 	$(LATEXMK) -C Compilation.tex
