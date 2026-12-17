@@ -44,10 +44,11 @@
 
 /source/
 
-# tools 下只发布编译直接读取的排版数据，不发布开发脚本
+# tools 下只发布编译直接读取的排版数据与导出脚本
 /tools/*
 !/tools/typeset/
 !/tools/crop/
+!/tools/export/
 /tools/typeset/*
 !/tools/typeset/generated_image_layout.tex
 /tools/crop/*

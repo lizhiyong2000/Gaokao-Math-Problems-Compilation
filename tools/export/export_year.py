@@ -1,0 +1,232 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+按年导出单文件试卷：output/<年份>/<卷名>.tex + .pdf
+
+对 content/<年份>/ 下的每一份试卷源文件：
+  1. 生成可独立编译的 tex（= documentclass 头 + styles.tex（字体替换）
+     + \\showanswerfalse + 正文原样），写入 output/<年份>/<卷名>.tex；
+  2. 在仓库根目录用 latexmk（xelatex）渲染出同名 PDF。
+
+增量规则：tex 内容与目标一致时不改写（避免 mtime 变动触发重编）；
+PDF 缺失、tex 更新或 --force 时才重新编译。
+
+用法：
+  python3 tools/export/export_year.py 2013          # 导出 2013 年
+  python3 tools/export/export_year.py 2013 --force  # 强制重编全部 PDF
+  python3 tools/export/export_year.py 2013 --no-pdf # 只生成 tex
+  python3 tools/export/export_year.py --all         # content/ 下所有年份
+"""
+
+import argparse
+import os
+import shutil
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]  # tools/export/export_year.py → 仓库根
+
+
+def find_latexmk() -> str:
+    """定位 latexmk：优先 PATH，然后常见 TeX 发行版目录（TeX Live 未加 PATH 也可用）。"""
+    found = shutil.which("latexmk")
+    if found:
+        return found
+    candidates = [
+        "/Library/TeX/texbin/latexmk",  # MacTeX
+    ]
+    import glob
+    candidates += sorted(
+        glob.glob("/usr/local/texlive/*/bin/*/latexmk"), reverse=True
+    )
+    for path in candidates:
+        if Path(path).is_file():
+            return path
+    sys.exit("错误：找不到 latexmk（PATH 与 /usr/local/texlive/*/bin 均未发现）")
+
+# styles.tex → 单文件自包含卷的字体替换（按字体文件名解析，绕过字体族名匹配）
+FONT_SUBS = [
+    ("\\setCJKmainfont{SimSun}[", "\\setCJKmainfont{Songti SC}["),
+    ("BoldFont = SimHei,", "BoldFont = Heiti SC,"),
+    ("ItalicFont = KaiTi", "ItalicFont = Kaiti SC"),
+    ("\\setmathfont{TeX Gyre Termes Math}", "\\setmathfont{texgyretermes-math.otf}"),
+    ("\\setmathfont{STIX}[", "\\setmathfont{STIXMath-Regular.otf}["),
+    ("\\setmathfont{Latin Modern Math}[", "\\setmathfont{latinmodern-math.otf}["),
+    ("\\setmathfont{Asana Math}[", "\\setmathfont{Asana-Math.otf}["),
+]
+
+
+def build_preamble(styles_text: str, src_rel: str) -> str:
+    body = styles_text
+    for old, new in FONT_SUBS:
+        count = body.count(old)
+        if count != 1:
+            sys.exit(f"错误：styles.tex 中字体替换项出现 {count} 次（期望 1 次）：{old}")
+        body = body.replace(old, new)
+    head = (
+        f"% 自动生成：单文件试卷（源 {src_rel}，可独立编译）\n"
+        "\\documentclass[12pt, oneside, UTF8]{ctexbook}\n"
+    )
+    return head + body + "\n\\showanswerfalse\n\\tallpagefalse\n\\begin{document}\n\\mainmatter\n"
+
+
+def chapter_title(source_text: str, src: Path) -> str:
+    for line in source_text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("\\chapter{") and stripped.endswith("}"):
+            return stripped[len("\\chapter{"): -1]
+    sys.exit(f"错误：{src} 里找不到 \\chapter{{…}} 卷名行")
+
+
+def render_tex(styles_text: str, source: Path, src_rel: str, year: str) -> tuple[str, str]:
+    """返回 (卷名, 完整单文件 tex 文本)。"""
+    body = source.read_text(encoding="utf-8")
+    title = chapter_title(body, source)
+    doc = (
+        build_preamble(styles_text, src_rel)
+        + f"\\examyear{{{year}年}}\n"
+        + body
+        + "\n\\end{document}"
+    )
+    return title, doc
+
+
+def ensure_tex(out_tex: Path, doc: str) -> str:
+    """内容一致时不改写，避免无谓的 PDF 重编。返回 'kept' / 'written'。"""
+    if out_tex.exists() and out_tex.read_text(encoding="utf-8") == doc:
+        return "kept"
+    out_tex.parent.mkdir(parents=True, exist_ok=True)
+    out_tex.write_text(doc, encoding="utf-8")
+    return "written"
+
+
+def compile_pdf(out_tex: Path, force: bool = False) -> None:
+    rel = out_tex.relative_to(REPO)
+    latexmk = find_latexmk()
+    # TeX Live 不在 PATH 时，把 latexmk 所在 bin 目录补进子进程 PATH，
+    # 否则 latexmk 能被直接路径调起，但它再去调 xelatex 时会 command not found。
+    env = dict(os.environ)
+    texbin = Path(latexmk).parent
+    env["PATH"] = f"{texbin}{os.pathsep}{env.get('PATH', '')}"
+    cmd = [
+        latexmk, "-xelatex", "-interaction=nonstopmode", "-halt-on-error",
+        "-e", '$xelatex = "xelatex -cnf-line=extra_mem_bot=10000000 %O %S"',
+        # 注意：这里的 latexmk 只认等号连写（-output-directory=dir），空格分开会报 unknown option
+        f"-output-directory={out_tex.parent.relative_to(REPO)}",
+        str(rel),
+    ]
+    if force:
+        # -g：无视 up-to-date 状态强制重编（也绕开上次失败的残留状态）
+        cmd.append("-g")
+    run = subprocess.run(
+        cmd, cwd=REPO, env=env, capture_output=True, text=True, timeout=1800
+    )
+    if run.returncode != 0:
+        log = out_tex.with_suffix(".log")
+        detail = f"（日志：{log.relative_to(REPO)}）" if log.exists() else ""
+        raise RuntimeError(f"latexmk 失败{detail}\n{run.stdout[-1500:]}")
+    # 清理本卷的辅助文件（只按本卷文件名匹配；目录里还有其他卷在并行编译，
+    # 不能整目录清），留下 tex 与 pdf。
+    stem = out_tex.stem
+    for extra in out_tex.parent.iterdir():
+        name = extra.name
+        if not name.startswith(stem + ".") and name != stem:
+            continue
+        if extra.suffix in (".tex", ".pdf"):
+            continue
+        if extra.is_file():
+            extra.unlink()
+
+
+def export_paper(source: Path, year: str, styles_text: str, make_pdf: bool, force: bool) -> dict:
+    rel = source.relative_to(REPO).as_posix()
+    title, doc = render_tex(styles_text, source, rel, year)
+    out_tex = REPO / "output" / year / f"{title}.tex"
+    if out_tex.resolve() == source.resolve():
+        return {"title": title, "status": "skipped-dup"}
+    state = ensure_tex(out_tex, doc)
+    if not make_pdf:
+        return {"title": title, "status": state}
+    out_pdf = out_tex.with_suffix(".pdf")
+    need = force or not out_pdf.exists() or out_pdf.stat().st_mtime < out_tex.stat().st_mtime
+    if not need:
+        return {"title": title, "status": "up-to-date"}
+    compile_pdf(out_tex, force=force)
+    return {"title": title, "status": "compiled" if state == "written" else "recompiled"}
+
+
+def year_dirs() -> list[str]:
+    content = REPO / "content"
+    if not content.is_dir():
+        return []
+    return sorted(
+        d.name for d in content.iterdir()
+        if d.is_dir() and d.name.isdigit() and len(d.name) == 4
+    )
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="按年导出单文件试卷（tex + pdf）")
+    ap.add_argument("year", nargs="?", help="四位年份，如 2013；或用 --all")
+    ap.add_argument("--all", action="store_true", help="导出 content/ 下所有年份")
+    ap.add_argument("--force", action="store_true", help="强制重编 PDF（忽略增量）")
+    ap.add_argument("--no-pdf", action="store_true", help="只生成 tex，不编译 PDF")
+    ap.add_argument("--jobs", type=int, default=2, help="并行编译数（默认 2）")
+    args = ap.parse_args()
+
+    years = year_dirs()
+    if args.all:
+        targets = years
+    elif args.year:
+        if args.year not in years:
+            sys.exit(f"错误：content/{args.year} 不存在。可用年份：{', '.join(years)}")
+        targets = [args.year]
+    else:
+        sys.exit("用法：export_year.py <年份> [--all] [--force] [--no-pdf] [--jobs N]")
+
+    styles_path = REPO / "styles.tex"
+    if not styles_path.exists():
+        sys.exit("错误：找不到 styles.tex")
+    styles_text = styles_path.read_text(encoding="utf-8")
+
+    any_fail = False
+    for year in targets:
+        sources = sorted((REPO / "content" / year).glob("*.tex"))
+        if not sources:
+            print(f"[{year}] 没有试卷源文件，跳过")
+            continue
+        print(f"[{year}] {len(sources)} 份试卷，"
+              f"{'仅生成 tex' if args.no_pdf else 'tex + pdf'}，并行 {args.jobs}")
+        results: list[dict] = []
+        tag = {
+            "kept": "tex 已最新", "written": "tex 已生成",
+            "up-to-date": "PDF 已最新", "compiled": "tex+PDF 已生成",
+            "recompiled": "PDF 已重编译", "skipped-dup": "跳过（源即目标）",
+        }
+        with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
+            futures = {
+                pool.submit(export_paper, s, year, styles_text, not args.no_pdf, args.force): s
+                for s in sources
+            }
+            for fut in as_completed(futures):
+                src = futures[fut]
+                try:
+                    r = fut.result()
+                    results.append(r)
+                    print(f"  ✓ {r['title']}：{tag[r['status']]}")
+                except Exception as exc:  # noqa: BLE001
+                    results.append({"title": src.name, "failed": True})
+                    print(f"  ✗ {src.name}：{exc}")
+        fails = [r for r in results if r.get("failed")]
+        done = len(results) - len(fails)
+        print(f"[{year}] 完成 {done}/{len(results)}"
+              + (f"，失败：{[f['title'] for f in fails]}" if fails else ""))
+        any_fail = any_fail or bool(fails)
+    if any_fail:
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
